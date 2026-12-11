@@ -34,7 +34,19 @@ map("n", "G", "Gzzzv")
 map("x", "<leader>p", [["_dP]])
 
 map({ "n", "v" }, "<leader>y", [["+y]])
-map("n", "<leader>Y", [["+Y]])
+
+-- Yank current buffer's file path: relative to cwd / absolute
+local function yank_path(modifier)
+	local path = vim.fn.expand("%" .. modifier)
+	if path == "" then
+		vim.notify("Buffer has no file path", vim.log.levels.WARN)
+		return
+	end
+	vim.fn.setreg("+", path)
+	vim.notify("Yanked: " .. path)
+end
+map("n", "<leader>yp", function() yank_path(":.") end)
+map("n", "<leader>yP", function() yank_path(":p") end)
 
 -- map("n", "Q", "<c-v>")
 map("n", "<leader>p", "<nop>") -- I press this so much before deciding on telescope
@@ -77,6 +89,44 @@ local function file_win()
 	end
 end
 
+local function has_file_win(node)
+	if node[1] == "leaf" then
+		return is_file_win(node[2])
+	end
+	return vim.iter(node[2]):any(has_file_win)
+end
+
+-- Special windows to pin along the split axis so 'equalalways' leaves their size alone.
+-- Vim treats a row as fixed-height if ANY child is (a col only if ALL are), and the
+-- reverse for width, so a pin is dropped when it would freeze a frame holding a file
+-- window: e.g. a full-height sidebar must still give up height for a horizontal split.
+local function special_pins(vertical)
+	local any_kind = vertical and "col" or "row"
+	local pins = {}
+	local function freezes_file(node) -- returns: frame is fixed, frame freezes a file window
+		if node[1] == "leaf" then
+			return pins[node[2]] or false, false
+		end
+		local any, all, bad = false, true, false
+		for _, child in ipairs(node[2]) do
+			local fixed, b = freezes_file(child)
+			any, all, bad = any or fixed, all and fixed, bad or b
+		end
+		local fixed = (node[1] == any_kind) and any or all
+		return fixed, bad or (fixed and has_file_win(node))
+	end
+	local layout = vim.fn.winlayout()
+	for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+		if vim.api.nvim_win_get_config(win).relative == "" and not is_file_win(win) then
+			pins[win] = true
+			if select(2, freezes_file(layout)) then
+				pins[win] = nil
+			end
+		end
+	end
+	return pins
+end
+
 local split_cmds = {
 	h = { here = "leftabove vsplit", edge = "topleft vsplit" },
 	j = { here = "rightbelow split", edge = "botright split" },
@@ -103,11 +153,37 @@ local function smart_split(key, direction)
 		if not source then
 			return
 		end
+		local vertical = direction == "h" or direction == "l"
+		local fix_opt = vertical and "winfixwidth" or "winfixheight"
+		local cross_opt = vertical and "winfixheight" or "winfixwidth"
+		local pins = special_pins(vertical)
+		local saved = {}
+		for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+			if vim.api.nvim_win_get_config(win).relative == "" then
+				saved[win] = { vim.wo[win].winfixwidth, vim.wo[win].winfixheight }
+				-- the split only needs room along one axis, keep the other untouched
+				vim.wo[win][cross_opt] = true
+				if pins[win] then
+					vim.wo[win][fix_opt] = true
+				end
+			end
+		end
 		local new
-		vim.api.nvim_win_call(source, function()
+		local ok, err = pcall(vim.api.nvim_win_call, source, function()
 			vim.cmd(split_cmds[direction].edge)
 			new = vim.api.nvim_get_current_win()
+			if vim.o.equalalways then
+				vim.cmd.wincmd("=")
+			end
 		end)
+		for win, fix in pairs(saved) do
+			if vim.api.nvim_win_is_valid(win) then
+				vim.wo[win].winfixwidth, vim.wo[win].winfixheight = fix[1], fix[2]
+			end
+		end
+		if not ok then
+			error(err)
+		end
 		vim.api.nvim_set_current_win(new)
 	end, { silent = true })
 end
